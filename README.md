@@ -1,4 +1,4 @@
-# Chatbot Backend
+# Common FastAPI Backend
 
 FastAPI + SQLModel (async) + PostgreSQL backend. It currently ships a sample **Heroes** CRUD API that demonstrates the project's conventions: layered architecture, optimistic locking, structured JSON logging, request tracing and Alembic migrations.
 
