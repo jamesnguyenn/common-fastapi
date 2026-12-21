@@ -6,6 +6,7 @@ from models.hero_model import (
     CreateHeroModel,
     HeroPage,
     HeroResponse,
+    IncrementAgeModel,
     UpdateHeroModel,
 )
 from services.hero_service import HeroService
@@ -57,6 +58,38 @@ async def update_hero(
 ):
     """Update a hero. Send the `version` you last read; a stale version returns 409."""
     return await hero_service.update_hero(hero_id, model)
+
+
+@router.put(
+    "/{hero_id}/locked",
+    response_model=HeroResponse,
+    responses={**NOT_FOUND, **CONFLICT},
+)
+async def update_hero_locked(
+    hero_id: int,
+    model: CreateHeroModel,
+    hero_service: HeroServiceDep,
+    nowait: Annotated[
+        bool, Query(description="Fail with 409 instead of waiting if the row is locked")
+    ] = False,
+):
+    """Pessimistic update: locks the row (SELECT ... FOR UPDATE).
+
+    Concurrent calls queue up and are all applied in turn; no `version` is needed.
+    """
+    return await hero_service.update_hero_locked(hero_id, model, nowait=nowait)
+
+
+@router.post(
+    "/{hero_id}/age/increment",
+    response_model=HeroResponse,
+    responses={**NOT_FOUND, **CONFLICT},
+)
+async def increment_hero_age(
+    hero_id: int, model: IncrementAgeModel, hero_service: HeroServiceDep
+):
+    """Atomic update: `age = age + by` in one SQL statement (409 if it would go below 0)."""
+    return await hero_service.increment_age(hero_id, model.by)
 
 
 @router.delete(

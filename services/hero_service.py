@@ -45,7 +45,7 @@ class HeroService:
 
     async def update_hero(self, hero_id: int, model: UpdateHeroModel) -> Hero:
         try:
-            hero = await self.repo.update_by_id(
+            hero = await self.repo.optimistic_update(
                 hero_id, model, expected_version=model.version
             )
         except DuplicateError:
@@ -57,6 +57,29 @@ class HeroService:
             "hero updated",
             extra={"details": {"hero_id": hero_id, "version": hero.version}},
         )
+        return hero
+
+    async def update_hero_locked(
+        self, hero_id: int, model: CreateHeroModel, *, nowait: bool = False
+    ) -> Hero:
+        """Pessimistic update: row lock, no version needed from the client."""
+        try:
+            hero = await self.repo.pessimistic_update(hero_id, model, nowait=nowait)
+        except DuplicateError:
+            raise DuplicateError("Hero name already exists") from None
+        if hero is None:
+            raise NotFoundError("Hero not found")
+        logger.info(
+            "hero updated (locked)",
+            extra={"details": {"hero_id": hero_id, "version": hero.version}},
+        )
+        return hero
+
+    async def increment_age(self, hero_id: int, by: int) -> Hero:
+        """Atomic update: age = age + by in a single statement, never below 0."""
+        hero = await self.repo.increment(hero_id, "age", by, min_value=0)
+        if hero is None:
+            raise NotFoundError("Hero not found")
         return hero
 
     async def delete_hero(self, hero_id: int) -> None:

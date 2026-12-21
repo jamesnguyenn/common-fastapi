@@ -148,3 +148,90 @@ async def test_concurrent_update_same_version_only_one_wins(client, n):
     assert final["version"] == 1
     winner = next(r for r in rs if r.status_code == 200).json()
     assert final["age"] == winner["age"]  # the final state is the winning request's
+
+
+# ---------- atomic update ----------
+async def test_atomic_increment_concurrent_never_loses_updates(client):
+    hero = await create(client, age=0)
+    rs = await asyncio.gather(
+        *[client.post(f"/heroes/{hero['id']}/age/increment", json={"by": 1}) for _ in range(30)]
+    )
+    assert all(r.status_code == 200 for r in rs)
+    final = (await client.get(f"/heroes/{hero['id']}")).json()
+    assert final["age"] == 30
+    assert final["version"] == 30  # every atomic update bumps the version
+
+
+async def test_atomic_increment_guard_blocks_negative_age(client):
+    hero = await create(client, age=2)
+    r = await client.post(f"/heroes/{hero['id']}/age/increment", json={"by": -5})
+    assert r.status_code == 409 and r.json()["code"] == "conflict"
+    assert (await client.get(f"/heroes/{hero['id']}")).json()["age"] == 2  # untouched
+
+
+async def test_atomic_increment_guard_is_atomic_under_concurrency(client):
+    hero = await create(client, age=10)
+    rs = await asyncio.gather(
+        *[client.post(f"/heroes/{hero['id']}/age/increment", json={"by": -1}) for _ in range(25)]
+    )
+    codes = [r.status_code for r in rs]
+    assert codes.count(200) == 10 and codes.count(409) == 15
+    assert (await client.get(f"/heroes/{hero['id']}")).json()["age"] == 0
+
+
+async def test_atomic_increment_404_and_validation(client):
+    assert (await client.post("/heroes/999/age/increment", json={"by": 1})).status_code == 404
+    hero = await create(client)
+    assert (await client.post(f"/heroes/{hero['id']}/age/increment", json={"by": 0})).status_code == 422
+
+
+# ---------- pessimistic update ----------
+async def test_locked_update_concurrent_all_applied_in_turn(client):
+    hero = await create(client)
+    rs = await asyncio.gather(
+        *[
+            client.put(
+                f"/heroes/{hero['id']}/locked",
+                json={"name": "Spider", "age": i, "secret_name": "p"},
+            )
+            for i in range(20)
+        ]
+    )
+    assert all(r.status_code == 200 for r in rs)  # no 409: writers queue on the lock
+    final = (await client.get(f"/heroes/{hero['id']}")).json()
+    assert final["version"] == 20
+
+
+async def test_locked_update_404_and_duplicate(client):
+    assert (
+        await client.put("/heroes/999/locked", json={"name": "z"})
+    ).status_code == 404
+    await create(client, name="A")
+    b = await create(client, name="B")
+    r = await client.put(f"/heroes/{b['id']}/locked", json={"name": "A"})
+    assert r.status_code == 409 and r.json()["code"] == "duplicate"
+
+
+async def test_locked_update_bumps_version_for_optimistic_clients(client):
+    hero = await create(client)
+    await client.put(f"/heroes/{hero['id']}/locked", json={"name": "Spider", "age": 5})
+    stale = await client.put(f"/heroes/{hero['id']}", json=update_body(hero))
+    assert stale.status_code == 409
+
+
+async def test_nowait_raises_conflict_when_row_is_locked(client):
+    from core.database import get_database
+    from core.exceptions import ConflictError
+    from repositories.hero_repository import HeroRepository
+
+    hero = await create(client)
+    factory = get_database().session_factory
+    async with factory() as holder, factory() as other:
+        await HeroRepository(holder).get(hero["id"], for_update=True)  # holds the lock
+        with pytest.raises(ConflictError):
+            await HeroRepository(other).get(hero["id"], for_update=True, nowait=True)
+        await other.rollback()  # a failed NOWAIT aborts the transaction (the request dependency does this)
+        # skip_locked treats a locked row as absent
+        assert await HeroRepository(other).get(hero["id"], for_update=True, skip_locked=True) is None
+        await holder.rollback()
+        await other.rollback()

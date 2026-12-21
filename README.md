@@ -78,6 +78,8 @@ Base path: `/heroes`. Interactive docs: `/docs`.
 | `GET` | `/heroes/` | List heroes (`page`, `page_size` ≤ 100, `name` filter) | 200 | 422 |
 | `GET` | `/heroes/{hero_id}` | Get one hero | 200 | 404 |
 | `PUT` | `/heroes/{hero_id}` | Update a hero (requires `version`) | 200 | 404, 409 duplicate name or stale version, 422 |
+| `PUT` | `/heroes/{hero_id}/locked` | Pessimistic update (row lock, no `version`; `?nowait=true`) | 200 | 404, 409 duplicate name or locked (`nowait`), 422 |
+| `POST` | `/heroes/{hero_id}/age/increment` | Atomic `age = age + by` (never below 0) | 200 | 404, 409 would go below 0, 422 |
 | `DELETE` | `/heroes/{hero_id}` | Delete a hero | 204 | 404 |
 
 `secret_name` is write-only: it is accepted on create/update but never returned.
@@ -99,6 +101,32 @@ curl -s -X PUT localhost:8000/heroes/1 -H 'Content-Type: application/json' \
 
 # list with filter and pagination
 curl -s 'localhost:8000/heroes/?name=spi&page=1&page_size=20'
+```
+
+### Choosing an update strategy
+
+`BaseRepository` ships three ways to modify a row safely under concurrency. Pick per use case:
+
+| Strategy | Repository method | Behaviour under conflict | Use when |
+|---|---|---|---|
+| **Optimistic** | `optimistic_update(id, data, expected_version=v)` | One writer wins, the others get `409` and must re-read | Conflicts are rare; clients can retry (typical CRUD edits from a UI) |
+| **Pessimistic** | `pessimistic_update(id, data, nowait=False)` | Writers queue on a `SELECT ... FOR UPDATE` lock and are all applied in turn; `nowait=True` fails fast with `409` | Conflicts are frequent, or the new value needs read-then-decide logic that one SQL statement cannot express |
+| **Atomic** | `atomic_update(id, {"col": expr}, where=[...])`, `increment(id, "col", by, min_value=, max_value=)` | The database computes the new value in one statement, so no update is ever lost; a failed guard returns `409` | Counters, balances, stock: `stock = stock - 1 WHERE stock >= 1` |
+
+Notes:
+
+- All three bump `version` (when the model has the column), so optimistic clients still detect changes made through the other strategies.
+- Locks are held until the request's transaction ends (one commit per request), so keep work inside a locked section short. For custom read-modify-write logic, call `get(id, for_update=True)` and then `update(obj, data)`.
+- `atomic_update` accepts SQL expressions, e.g. `{"stock": Product.stock - 1}` with `where=[Product.stock >= 1]`.
+
+```bash
+# pessimistic: no version needed; concurrent calls are serialised
+curl -s -X PUT localhost:8000/heroes/1/locked -H 'Content-Type: application/json' \
+  -d '{"name":"Spider","age":22,"secret_name":"Peter"}'
+
+# atomic: 30 concurrent calls always add exactly 30
+curl -s -X POST localhost:8000/heroes/1/age/increment -H 'Content-Type: application/json' \
+  -d '{"by":1}'
 ```
 
 ### Error format
